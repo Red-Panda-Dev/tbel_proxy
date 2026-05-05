@@ -8,38 +8,40 @@ Go module root for `tokenbel-proxy`. Standalone HTTP service that forwards outbo
 
 ```text
 src/
-├── main.go           # Server startup, route registration, graceful shutdown
-├── handler/          # /proxy + /socks5 request handling, auth, URL parsing + tests
-│   ├── proxy.go      # ProxyHandler: auth check → parse target → upstream → respond
-│   └── proxy_test.go # Stub-based unit tests for all error paths and success
-├── client/           # SOCKS5 upstream client with local DNS resolver
-│   └── socks5.go     # TLS client wrapper, custom dialer, profile mapping
-├── config/           # Env-backed config loader
-│   └── config.go     # Reads TOKENBEL_PROXY_* env vars
-├── response/         # JSON error response helpers
-│   └── error.go      # ErrorResponse struct with Write() helper
-├── Dockerfile        # Multi-stage: golang:alpine → alpine
-├── go.mod / go.sum   # Dependencies (tls-client, fhttp, x/net)
-└── README.md         # API docs, config reference, Docker guide
+├── main.go             # Server startup, middleware wiring, graceful shutdown
+├── handler/            # HTTP handlers, middleware, auth, URL parsing + tests
+├── client/             # SOCKS5/TLS upstream client with local DNS resolver
+│   └── socks5.go       # TLS client wrapper, custom dialer, profile mapping
+├── config/             # Env-backed config loader + tests
+│   ├── config.go       # Reads TOKENBEL_PROXY_* env vars
+│   └── config_test.go  # Tests for envInt/envBool/envFloat/envString/envCSV
+├── response/           # JSON error response helpers
+│   └── error.go        # ErrorResponse struct with Write() helper
+├── Dockerfile          # Multi-stage: golang:alpine → alpine
+├── go.mod / go.sum     # Dependencies (tls-client, fhttp, x/net, x/time)
+└── README.md           # API docs, config reference, Docker guide
 ```
 
 ## Local boundaries and invariants
 
-- `main.go` registers `/proxy`, `/socks5`, and `/health`. Both proxy routes use the same `ProxyHandler`.
-- Auth: `Authorization: Bearer <token>` must match `TOKENBEL_PROXY_BEARER_TOKEN`.
-- URL resolution: `url` param used as-is; `target` param gets `https://` prepended. Extra query params (except `url`, `target`, `method`, `data_type`) are forwarded to upstream.
-- Method: only `GET` allowed (case-insensitive). Empty `method` defaults to GET.
+- `main.go` wires middleware: `RequestIDMiddleware → RateLimitMiddleware → ProxyHandler`. `/health` bypasses the proxy middleware chain.
+- Per-request timeout: `context.WithTimeout(r.Context(), h.timeout)` in `ProxyHandler.ServeHTTP`.
+- Server timeouts: `ReadTimeout=30s`, `WriteTimeout=timeout+10s`.
+- Only HTTPS upstream targets are allowed. `parseTarget()` rejects `http://` with 400.
+- Domain allowlist (if configured): exact match or subdomain match (`host == domain || HasSuffix(host, "."+domain)`).
 - Upstream 403/429 responses are intercepted and returned as `upstream_rejected` error shape.
-- Hop-by-hop response headers (`Content-Length`, `Transfer-Encoding`, `Content-Encoding`, etc.) are stripped before forwarding.
-- `client.upstreamClient` interface enables test stubs in `handler/proxy_test.go`.
+- Hop-by-hop response headers are stripped before forwarding.
+- `client.upstreamClient` interface enables test stubs — `handler` never imports `client` directly except for types.
+- `client/socks5.go` mixes `net/http` and `fhttp` types — inbound headers are `net/http.Header`, outbound use `fhttp.Header`. Do not swap them.
+- `config.Load()` is called once at startup. Required env vars (`TOKENBEL_PROXY_SOCKS5_URL`, `TOKENBEL_PROXY_BEARER_TOKEN`) cause fatal exit if empty.
 
 ## Safe change rules
 
 - Auth, URL parsing, and error-mapping changes must stay aligned with `README.md`.
 - Update `handler/proxy_test.go` when changing routing, auth, parsing, or error classification.
-- `client/socks5.go` mixes `net/http` and `fhttp` types — inbound headers are `net/http.Header`, outbound use `fhttp.Header`. Do not swap them.
 - The custom `localDNSProxyDialer` resolves hostnames to IPv4 locally before SOCKS5 connect. Changes here affect how the SOCKS5 handshake encodes the target address.
 - Treat this as internet-exposed proxy code — URL parsing and header changes can introduce SSRF or header-injection vulnerabilities.
+- `NewProxyHandler` signature changes ripple to `main.go` and all handler tests.
 
 ## Validation
 
@@ -52,4 +54,6 @@ go build ./...
 ## Nearby docs
 
 - `README.md` — full API contract, env config table, Docker instructions
-- `handler/proxy_test.go` — test cases covering auth, missing target, invalid method, timeout, bad gateway, 429, header forwarding
+- `handler/AGENTS.md` — handler-local guidance (middleware chain, testing patterns)
+- `handler/proxy_test.go` — test cases covering auth, parsing, error classification, header forwarding, HTTPS, allowlist
+- `../../ARCHITECTURE.md` — system architecture, invariants, request flow
