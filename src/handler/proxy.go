@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"tokenbel-proxy/client"
 	"tokenbel-proxy/response"
@@ -20,19 +21,27 @@ type upstreamClient interface {
 }
 
 type ProxyHandler struct {
-	client      upstreamClient
-	bearerToken string
+	client         upstreamClient
+	bearerToken    string
+	timeout        time.Duration
+	allowedDomains []string
 }
 
-func NewProxyHandler(c upstreamClient, bearerToken string) *ProxyHandler {
-	return &ProxyHandler{client: c, bearerToken: bearerToken}
+func NewProxyHandler(c upstreamClient, bearerToken string, timeout time.Duration, allowedDomains []string) *ProxyHandler {
+	return &ProxyHandler{
+		client:         c,
+		bearerToken:    bearerToken,
+		timeout:        timeout,
+		allowedDomains: allowedDomains,
+	}
 }
 
 func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	log.Printf("proxy request start method=%s path=%s query=%q remote=%s", r.Method, r.URL.Path, r.URL.RawQuery, r.RemoteAddr)
+	logger := slog.With("request_id", getRequestID(r), "remote", r.RemoteAddr)
+	logger.Info("proxy request start", "method", r.Method, "path", r.URL.Path)
 
 	if !h.isAuthorized(r) {
-		log.Printf("proxy request unauthorized path=%s remote=%s", r.URL.Path, r.RemoteAddr)
+		logger.Warn("proxy request unauthorized")
 		response.NewErrorResponse("unauthorized", "invalid or missing bearer token", "").
 			Write(w, http.StatusUnauthorized)
 		return
@@ -40,13 +49,19 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	targetURL, method, err := h.parseTarget(r)
 	if err != nil {
-		log.Printf("proxy request bad_input path=%s remote=%s err=%q", r.URL.Path, r.RemoteAddr, err.Error())
+		logger.Warn("proxy request bad input", "error", err)
 		response.NewErrorResponse("bad_request", err.Error(), "").Write(w, http.StatusBadRequest)
 		return
 	}
 
+	if !h.isDomainAllowed(targetURL) {
+		logger.Warn("proxy request domain not allowed", "target", targetURL)
+		response.NewErrorResponse("forbidden", "target domain not allowed", "").Write(w, http.StatusForbidden)
+		return
+	}
+
 	preparedHeaders := cloneInboundHeaders(r.Header)
-	log.Printf("proxy request upstream_dispatch method=%s target=%s remote=%s headers=%s", method, targetURL, r.RemoteAddr, headersForLog(preparedHeaders))
+	logger.Info("proxy request upstream dispatch", "method", method, "target", targetURL, "headers", headersForLog(preparedHeaders))
 
 	req := &client.UpstreamRequest{
 		Method:  method,
@@ -55,15 +70,18 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Body:    nil,
 	}
 
-	upstreamResp, err := h.client.Do(r.Context(), req)
+	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
+	defer cancel()
+
+	upstreamResp, err := h.client.Do(ctx, req)
 	if err != nil {
-		log.Printf("proxy request upstream_error target=%s remote=%s err=%q", targetURL, r.RemoteAddr, err.Error())
+		logger.Error("proxy request upstream error", "target", targetURL, "error", err)
 		h.writeProxyError(w, err)
 		return
 	}
 
 	if upstreamResp.StatusCode == http.StatusForbidden || upstreamResp.StatusCode == http.StatusTooManyRequests {
-		log.Printf("proxy request upstream_rejected target=%s status=%d remote=%s", targetURL, upstreamResp.StatusCode, r.RemoteAddr)
+		logger.Warn("proxy request upstream rejected", "target", targetURL, "status", upstreamResp.StatusCode)
 		reason := strings.TrimSpace(string(upstreamResp.Body))
 		reason = truncate(reason, 600)
 		response.NewErrorResponse("upstream_rejected", "upstream returned anti-bot status", reason).
@@ -74,12 +92,29 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyResponseHeaders(w.Header(), upstreamResp.Headers)
 	w.WriteHeader(upstreamResp.StatusCode)
 	_, _ = w.Write(upstreamResp.Body)
-	log.Printf("proxy request success target=%s status=%d bytes=%d remote=%s", targetURL, upstreamResp.StatusCode, len(upstreamResp.Body), r.RemoteAddr)
+	logger.Info("proxy request success", "target", targetURL, "status", upstreamResp.StatusCode, "bytes", len(upstreamResp.Body))
 }
 
 func (h *ProxyHandler) isAuthorized(r *http.Request) bool {
 	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 	return authHeader == "Bearer "+h.bearerToken
+}
+
+func (h *ProxyHandler) isDomainAllowed(targetURL string) bool {
+	if len(h.allowedDomains) == 0 {
+		return true
+	}
+	parsed, err := url.Parse(targetURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	for _, domain := range h.allowedDomains {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *ProxyHandler) parseTarget(r *http.Request) (string, string, error) {
@@ -104,6 +139,10 @@ func (h *ProxyHandler) parseTarget(r *http.Request) (string, string, error) {
 	parsedTarget, err := url.Parse(rawTarget)
 	if err != nil || parsedTarget.Host == "" {
 		return "", "", fmt.Errorf("invalid url parameter: %s", rawTarget)
+	}
+
+	if parsedTarget.Scheme != "https" {
+		return "", "", fmt.Errorf("only HTTPS targets are allowed, got scheme: %s", parsedTarget.Scheme)
 	}
 
 	method := strings.ToUpper(strings.TrimSpace(query.Get("method")))
@@ -166,7 +205,6 @@ func copyResponseHeaders(dst, src http.Header) {
 		if shouldSkipResponseHeader(key) {
 			continue
 		}
-
 		for _, value := range values {
 			dst.Add(key, value)
 		}
