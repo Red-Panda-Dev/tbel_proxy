@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"tokenbel-proxy/client"
 )
@@ -25,8 +26,22 @@ func (s *stubUpstreamClient) Do(_ context.Context, req *client.UpstreamRequest) 
 	return s.resp, nil
 }
 
+type timeoutStub struct {
+	req *client.UpstreamRequest
+}
+
+func (s *timeoutStub) Do(ctx context.Context, req *client.UpstreamRequest) (*client.UpstreamResponse, error) {
+	s.req = req
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func newTestHandler(stub upstreamClient) *ProxyHandler {
+	return NewProxyHandler(stub, "secret-token", 60*time.Second, nil)
+}
+
 func TestServeHTTP_UnauthorizedWhenMissingHeader(t *testing.T) {
-	h := NewProxyHandler(&stubUpstreamClient{}, "secret-token")
+	h := newTestHandler(&stubUpstreamClient{})
 	req := httptest.NewRequest(http.MethodGet, "/proxy?url=https://example.com/a&method=get", nil)
 	rr := httptest.NewRecorder()
 
@@ -38,7 +53,7 @@ func TestServeHTTP_UnauthorizedWhenMissingHeader(t *testing.T) {
 }
 
 func TestServeHTTP_BadRequestWhenURLMissing(t *testing.T) {
-	h := NewProxyHandler(&stubUpstreamClient{}, "secret-token")
+	h := newTestHandler(&stubUpstreamClient{})
 	req := httptest.NewRequest(http.MethodGet, "/proxy?method=get", nil)
 	req.Header.Set("Authorization", "Bearer secret-token")
 	rr := httptest.NewRecorder()
@@ -51,7 +66,7 @@ func TestServeHTTP_BadRequestWhenURLMissing(t *testing.T) {
 }
 
 func TestServeHTTP_BadRequestWhenMethodInvalid(t *testing.T) {
-	h := NewProxyHandler(&stubUpstreamClient{}, "secret-token")
+	h := newTestHandler(&stubUpstreamClient{})
 	req := httptest.NewRequest(http.MethodGet, "/proxy?url=https://example.com/a&method=post", nil)
 	req.Header.Set("Authorization", "Bearer secret-token")
 	rr := httptest.NewRecorder()
@@ -64,7 +79,7 @@ func TestServeHTTP_BadRequestWhenMethodInvalid(t *testing.T) {
 }
 
 func TestServeHTTP_BadGatewayOnProxyError(t *testing.T) {
-	h := NewProxyHandler(&stubUpstreamClient{err: errors.New("proxy refused")}, "secret-token")
+	h := newTestHandler(&stubUpstreamClient{err: errors.New("proxy refused")})
 	req := httptest.NewRequest(http.MethodGet, "/proxy?url=https://example.com/a&method=get", nil)
 	req.Header.Set("Authorization", "Bearer secret-token")
 	rr := httptest.NewRecorder()
@@ -77,11 +92,11 @@ func TestServeHTTP_BadGatewayOnProxyError(t *testing.T) {
 }
 
 func TestServeHTTP_HandlesUpstream429(t *testing.T) {
-	h := NewProxyHandler(&stubUpstreamClient{resp: &client.UpstreamResponse{
+	h := newTestHandler(&stubUpstreamClient{resp: &client.UpstreamResponse{
 		StatusCode: http.StatusTooManyRequests,
 		Headers:    http.Header{"Content-Type": []string{"application/json"}},
 		Body:       []byte(`{"challenge":"bot"}`),
-	}}, "secret-token")
+	}})
 
 	req := httptest.NewRequest(http.MethodGet, "/proxy?url=https://example.com/a&method=get", nil)
 	req.Header.Set("Authorization", "Bearer secret-token")
@@ -107,7 +122,7 @@ func TestServeHTTP_ForwardsQueryParamsAndHeaders(t *testing.T) {
 		},
 		Body: []byte(`{"ok":true}`),
 	}}
-	h := NewProxyHandler(stub, "secret-token")
+	h := newTestHandler(stub)
 
 	req := httptest.NewRequest(http.MethodGet, "/proxy?url=https://example.com/api?x=1&method=get&regnum=123", nil)
 	req.Header.Set("Authorization", "Bearer secret-token")
@@ -136,5 +151,131 @@ func TestServeHTTP_ForwardsQueryParamsAndHeaders(t *testing.T) {
 	}
 	if got := rr.Header().Get("Content-Length"); got != "" {
 		t.Fatalf("expected Content-Length to be stripped, got %s", got)
+	}
+}
+
+func TestServeHTTP_RejectsHTTPTarget(t *testing.T) {
+	h := newTestHandler(&stubUpstreamClient{})
+	req := httptest.NewRequest(http.MethodGet, "/proxy?url=http://example.com/a&method=get", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rr := httptest.NewRecorder()
+
+	h.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected %d, got %d", http.StatusBadRequest, rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), "only HTTPS") {
+		t.Fatalf("expected HTTPS-only error, got %s", rr.Body.String())
+	}
+}
+
+func TestServeHTTP_RejectsDisallowedDomain(t *testing.T) {
+	h := NewProxyHandler(&stubUpstreamClient{resp: &client.UpstreamResponse{
+		StatusCode: http.StatusOK,
+		Body:       []byte(`ok`),
+	}}, "secret-token", 60*time.Second, []string{"allowed.com"})
+
+	req := httptest.NewRequest(http.MethodGet, "/proxy?url=https://blocked.com/a&method=get", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rr := httptest.NewRecorder()
+
+	h.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected %d, got %d", http.StatusForbidden, rr.Code)
+	}
+}
+
+func TestServeHTTP_AllowsDomainInAllowlist(t *testing.T) {
+	stub := &stubUpstreamClient{resp: &client.UpstreamResponse{
+		StatusCode: http.StatusOK,
+		Body:       []byte(`ok`),
+	}}
+	h := NewProxyHandler(stub, "secret-token", 60*time.Second, []string{"allowed.com"})
+
+	req := httptest.NewRequest(http.MethodGet, "/proxy?url=https://allowed.com/a&method=get", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rr := httptest.NewRecorder()
+
+	h.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected %d, got %d", http.StatusOK, rr.Code)
+	}
+}
+
+func TestServeHTTP_AllowsSubdomainInAllowlist(t *testing.T) {
+	stub := &stubUpstreamClient{resp: &client.UpstreamResponse{
+		StatusCode: http.StatusOK,
+		Body:       []byte(`ok`),
+	}}
+	h := NewProxyHandler(stub, "secret-token", 60*time.Second, []string{"allowed.com"})
+
+	req := httptest.NewRequest(http.MethodGet, "/proxy?url=https://sub.allowed.com/a&method=get", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rr := httptest.NewRecorder()
+
+	h.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected %d, got %d", http.StatusOK, rr.Code)
+	}
+}
+
+func TestServeHTTP_TimeoutReturns504(t *testing.T) {
+	h := NewProxyHandler(&timeoutStub{}, "secret-token", 50*time.Millisecond, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/proxy?url=https://example.com/a&method=get", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rr := httptest.NewRecorder()
+
+	h.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected %d, got %d", http.StatusGatewayTimeout, rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), "gateway_timeout") {
+		t.Fatalf("expected gateway_timeout, got %s", rr.Body.String())
+	}
+}
+
+func TestServeHTTP_RequestIDInResponse(t *testing.T) {
+	h := newTestHandler(&stubUpstreamClient{resp: &client.UpstreamResponse{
+		StatusCode: http.StatusOK,
+		Body:       []byte(`ok`),
+	}})
+
+	wrapped := RequestIDMiddleware(h)
+	req := httptest.NewRequest(http.MethodGet, "/proxy?url=https://example.com/a&method=get", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rr := httptest.NewRecorder()
+
+	wrapped.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected %d, got %d", http.StatusOK, rr.Code)
+	}
+	if rid := rr.Header().Get("X-Request-ID"); rid == "" {
+		t.Fatal("expected X-Request-ID header in response")
+	}
+}
+
+func TestServeHTTP_RequestIDForwardedFromRequest(t *testing.T) {
+	h := newTestHandler(&stubUpstreamClient{resp: &client.UpstreamResponse{
+		StatusCode: http.StatusOK,
+		Body:       []byte(`ok`),
+	}})
+
+	wrapped := RequestIDMiddleware(h)
+	req := httptest.NewRequest(http.MethodGet, "/proxy?url=https://example.com/a&method=get", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	req.Header.Set("X-Request-ID", "custom-id-123")
+	rr := httptest.NewRecorder()
+
+	wrapped.ServeHTTP(rr, req)
+
+	if rid := rr.Header().Get("X-Request-ID"); rid != "custom-id-123" {
+		t.Fatalf("expected X-Request-ID=custom-id-123, got %s", rid)
 	}
 }
