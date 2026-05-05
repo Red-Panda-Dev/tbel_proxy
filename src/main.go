@@ -2,8 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,31 +20,42 @@ func main() {
 	cfg := config.Load()
 
 	if cfg.Socks5ProxyURL == "" {
-		log.Fatal("missing required env var TOKENBEL_PROXY_SOCKS5_URL")
+		slog.Error("missing required env var", "var", "TOKENBEL_PROXY_SOCKS5_URL")
+		os.Exit(1)
 	}
 	if cfg.AuthBearerToken == "" {
-		log.Fatal("missing required env var TOKENBEL_PROXY_BEARER_TOKEN")
+		slog.Error("missing required env var", "var", "TOKENBEL_PROXY_BEARER_TOKEN")
+		os.Exit(1)
 	}
 
 	httpClient, err := client.NewClient(cfg.Socks5ProxyURL, cfg.Timeout, cfg.ClientProfile, cfg.InsecureTLS)
 	if err != nil {
-		log.Fatalf("Failed to create SOCKS5 client: %v", err)
+		slog.Error("failed to create SOCKS5 client", "error", err)
+		os.Exit(1)
 	}
 
-	proxyHandler := handler.NewProxyHandler(httpClient, cfg.AuthBearerToken)
+	var proxyHandler http.Handler = handler.NewProxyHandler(httpClient, cfg.AuthBearerToken, cfg.Timeout, cfg.AllowedDomains)
 
-	http.Handle("/proxy", proxyHandler)
-	http.Handle("/socks5", proxyHandler)
-	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"ok"}`))
-	})
+	if cfg.RateLimit > 0 {
+		burst := cfg.RateBurst
+		if burst <= 0 {
+			burst = int(cfg.RateLimit)
+		}
+		proxyHandler = handler.NewRateLimitMiddleware(burst, cfg.RateLimit)(proxyHandler)
+	}
+
+	proxyHandler = handler.RequestIDMiddleware(proxyHandler)
+
+	mux := http.NewServeMux()
+	mux.Handle("/proxy", proxyHandler)
+	mux.Handle("/socks5", proxyHandler)
+	mux.Handle("/health", handler.NewHealthHandler(cfg.Socks5ProxyURL))
 
 	server := &http.Server{
 		Addr:         fmt.Sprintf(":%d", cfg.Port),
-		ReadTimeout:  cfg.Timeout,
-		WriteTimeout: cfg.Timeout,
+		Handler:      mux,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: cfg.Timeout + 10*time.Second,
 	}
 
 	quit := make(chan os.Signal, 1)
@@ -51,13 +63,24 @@ func main() {
 
 	go func() {
 		<-quit
+		slog.Info("shutting down server")
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		server.Shutdown(ctx)
+		if err := server.Shutdown(ctx); err != nil {
+			slog.Error("server shutdown error", "error", err)
+		}
 	}()
 
-	log.Printf("Server starting on :%d", cfg.Port)
-	if err := server.ListenAndServe(); err != http.ErrServerClosed {
-		log.Fatalf("Server error: %v", err)
+	slog.Info("server starting",
+		"port", cfg.Port,
+		"timeout", cfg.Timeout,
+		"profile", cfg.ClientProfile,
+		"insecure_tls", cfg.InsecureTLS,
+		"rate_limit", cfg.RateLimit,
+		"allowed_domains", cfg.AllowedDomains,
+	)
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Error("server error", "error", err)
+		os.Exit(1)
 	}
 }
