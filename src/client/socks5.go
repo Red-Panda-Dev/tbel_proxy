@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -47,7 +47,7 @@ func NewClient(proxyURL string, timeout time.Duration, profileName string, insec
 		return nil, fmt.Errorf("unsupported proxy scheme: %s (expected socks5 or socks5h)", u.Scheme)
 	}
 	if scheme != "socks5" {
-		log.Printf("tls-client proxy scheme override original=%s forced=socks5 for local DNS mode", scheme)
+		slog.Info("tls-client proxy scheme override", "original", scheme, "forced", "socks5")
 	}
 
 	profile, err := mapProfile(profileName)
@@ -59,15 +59,10 @@ func NewClient(proxyURL string, timeout time.Duration, profileName string, insec
 		tls_client.WithClientProfile(profile),
 		tls_client.WithTimeoutSeconds(int(timeout.Seconds())),
 		tls_client.WithProxyDialerFactory(newLocalDNSProxyDialerFactory()),
-		tls_client.WithInsecureSkipVerify(),
 	}
 
-	if !insecureSkipVerify {
-		options = []tls_client.HttpClientOption{
-			tls_client.WithClientProfile(profile),
-			tls_client.WithTimeoutSeconds(int(timeout.Seconds())),
-			tls_client.WithProxyDialerFactory(newLocalDNSProxyDialerFactory()),
-		}
+	if insecureSkipVerify {
+		options = append(options, tls_client.WithInsecureSkipVerify())
 	}
 
 	normalizedProxyURL := normalizeProxyURL(u)
@@ -76,12 +71,11 @@ func NewClient(proxyURL string, timeout time.Duration, profileName string, insec
 		return nil, fmt.Errorf("create tls client: %w", err)
 	}
 
-	log.Printf(
-		"tls-client init profile=%s timeout=%s insecure_tls=%t proxy=%s",
-		profileName,
-		timeout,
-		insecureSkipVerify,
-		maskProxyURL(normalizedProxyURL),
+	slog.Info("tls-client init",
+		"profile", profileName,
+		"timeout", timeout,
+		"insecure_tls", insecureSkipVerify,
+		"proxy", maskProxyURL(normalizedProxyURL),
 	)
 
 	if err = httpClient.SetProxy(normalizedProxyURL); err != nil {
@@ -123,15 +117,13 @@ func (d *localDNSProxyDialer) DialContext(ctx context.Context, network, address 
 		return d.next.DialContext(ctx, network, address)
 	}
 
-	// Important: resolve hostname locally to IPv4 before SOCKS connect.
-	// This makes the SOCKS handshake carry the target IP (0x01) instead of the domain (0x03).
 	ipv4Address, err := resolveIPv4(ctx, host)
 	if err != nil {
 		return nil, fmt.Errorf("local dns resolve %s: %w", host, err)
 	}
 
 	resolvedAddress := net.JoinHostPort(ipv4Address, port)
-	log.Printf("tls-client local DNS resolved host=%s ipv4=%s", host, ipv4Address)
+	slog.Debug("tls-client local DNS resolved", "host", host, "ipv4", ipv4Address)
 	return d.next.DialContext(ctx, network, resolvedAddress)
 }
 
@@ -190,22 +182,26 @@ func (c *Client) Do(ctx context.Context, req *UpstreamRequest) (*UpstreamRespons
 
 	outReq = outReq.WithContext(ctx)
 	forwardHeaders(outReq, req.Headers)
-	log.Printf(
-		"tls-client request prepared method=%s url=%s headers=%s body_bytes=%d",
-		strings.ToUpper(req.Method),
-		req.URL,
-		headersForLog(http.Header(outReq.Header)),
-		len(req.Body),
+	slog.Debug("tls-client request prepared",
+		"method", strings.ToUpper(req.Method),
+		"url", req.URL,
+		"headers", headersForLog(http.Header(outReq.Header)),
+		"body_bytes", len(req.Body),
 	)
 
 	resp, err := c.httpClient.Do(outReq)
 	if err != nil {
-		log.Printf("tls-client request failed method=%s url=%s err=%q", strings.ToUpper(req.Method), req.URL, err.Error())
+		slog.Error("tls-client request failed", "method", strings.ToUpper(req.Method), "url", req.URL, "error", err)
 		return nil, err
 	}
 	defer resp.Body.Close()
 
-	log.Printf("tls-client response received method=%s url=%s status=%d headers=%s", strings.ToUpper(req.Method), req.URL, resp.StatusCode, headersForLog(http.Header(resp.Header)))
+	slog.Debug("tls-client response received",
+		"method", strings.ToUpper(req.Method),
+		"url", req.URL,
+		"status", resp.StatusCode,
+		"headers", headersForLog(http.Header(resp.Header)),
+	)
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
