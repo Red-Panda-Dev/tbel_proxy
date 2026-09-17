@@ -11,6 +11,7 @@ type Config struct {
 	Port            int
 	Timeout         time.Duration
 	Socks5ProxyURL  string
+	HttpsProxyURL   string
 	AuthBearerToken string
 	ClientProfile   string
 	InsecureTLS     bool
@@ -24,6 +25,7 @@ func Load() *Config {
 		Port:            envInt("TOKENBEL_PROXY_PORT", 8080),
 		Timeout:         time.Duration(envInt("TOKENBEL_PROXY_TIMEOUT", 120)) * time.Second,
 		Socks5ProxyURL:  os.Getenv("TOKENBEL_PROXY_SOCKS5_URL"),
+		HttpsProxyURL:   os.Getenv("TOKENBEL_PROXY_HTTPS_URL"),
 		AuthBearerToken: os.Getenv("TOKENBEL_PROXY_BEARER_TOKEN"),
 		ClientProfile:   envString("TOKENBEL_PROXY_CLIENT_PROFILE", "chrome_120"),
 		InsecureTLS:     envBool("TOKENBEL_PROXY_INSECURE_TLS", true),

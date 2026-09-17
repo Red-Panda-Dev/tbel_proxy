@@ -2,17 +2,18 @@
 
 ## 1. High-Level Overview
 
-tokenbel-proxy is a Go HTTP reverse proxy that forwards outbound GET requests through a SOCKS5 proxy with TLS client fingerprinting. Its purpose is to act as a controlled gateway: callers authenticate with a bearer token, specify an HTTPS target, and the service relays the request through a SOCKS5 tunnel using a browser-like TLS fingerprint (`Observed` — `src/client/socks5.go` uses `bogdanfinn/tls-client` with selectable Chrome/Firefox profiles).
+tokenbel-proxy is a Go HTTP reverse proxy that forwards outbound GET requests through an upstream proxy with TLS client fingerprinting. Its purpose is to act as a controlled gateway: callers authenticate with a bearer token, specify an HTTPS target, and the service relays the request through either a SOCKS5 tunnel (local DNS) or an HTTP(S) CONNECT tunnel (remote DNS at the proxy exit), in both cases using a browser-like TLS fingerprint (`Observed` — `src/client/socks5.go` and `src/client/https.go` use `bogdanfinn/tls-client` with selectable Chrome/Firefox profiles).
 
-The service exposes two proxy routes (`/proxy`, `/socks5`) and a health endpoint (`/health`). It is designed for internet-exposed deployment: bearer-token auth, per-IP rate limiting, HTTPS-only upstream enforcement, and optional domain allowlisting are all built in (`Observed` — `src/handler/proxy.go`, `src/handler/ratelimit.go`, `src/README.md`).
+The service exposes three proxy routes (`/proxy`, `/socks5` — SOCKS5 upstream; `/https` — HTTP(S) CONNECT upstream, optional) and a health endpoint (`/health`). It is designed for internet-exposed deployment: bearer-token auth, per-IP rate limiting, HTTPS-only upstream enforcement, and optional domain allowlisting are all built in (`Observed` — `src/handler/proxy.go`, `src/handler/ratelimit.go`, `src/README.md`).
 
-The architectural paradigm is a layered single-binary HTTP server: configuration → middleware chain → request handler → upstream client → SOCKS5 tunnel. There is no database, no async processing, and no external state. All request processing is synchronous within the standard Go HTTP server model.
+The architectural paradigm is a layered single-binary HTTP server: configuration → middleware chain → request handler → upstream client → proxy tunnel (SOCKS5 or HTTP CONNECT). There is no database, no async processing, and no external state. All request processing is synchronous within the standard Go HTTP server model.
 
 Evidence anchors:
 - `src/go.mod` — Go module `tokenbel-proxy`, dependencies on `tls-client`, `fhttp`, `golang.org/x/net`, `golang.org/x/time`
 - `src/main.go` — server startup, `ServeMux` routing, middleware wiring, graceful shutdown
 - `src/handler/proxy.go` — proxy handler with auth, URL parsing, upstream dispatch
 - `src/client/socks5.go` — SOCKS5/TLS upstream client with custom local DNS dialer
+- `src/client/https.go` — HTTP(S) CONNECT upstream client (remote DNS, User-Agent forwarding)
 - `src/config/config.go` — environment-variable configuration (`TOKENBEL_PROXY_*` prefix)
 - `src/Dockerfile` — multi-stage build for containerized deployment
 
@@ -32,7 +33,7 @@ config ──→ main ──→ handler ──→ client
 
 **handler** — Request processing layer: authentication, URL parsing, domain allowlisting, rate limiting, request ID tracking, error classification, and health checking. Depends on `client` only through the `upstreamClient` interface (defined in `handler`), and on `response` for error JSON formatting. Never imports the concrete `client.Client` type.
 
-**client** — Upstream transport. Wraps `bogdanfinn/tls-client` with a custom `localDNSProxyDialer` that resolves hostnames to IPv4 locally before passing them to the SOCKS5 dialer. Uses `fhttp` (not `net/http`) for outbound requests due to the `tls-client` API requirement. Defines `UpstreamRequest`/`UpstreamResponse` types shared with `handler`.
+**client** — Upstream transport. Two constructors over one shared `Client`: `NewSocks5Client` (SOCKS5, custom `localDNSProxyDialer` resolving hostnames to IPv4 locally before the SOCKS5 handshake, caller `User-Agent` dropped) and `NewHttpsClient` (HTTP(S) CONNECT, no custom dialer — the CONNECT request carries the target hostname so DNS resolves at the proxy exit, caller `User-Agent` forwarded with a profile-matched fallback). Uses `fhttp` (not `net/http`) for outbound requests due to the `tls-client` API requirement. Defines `UpstreamRequest`/`UpstreamResponse` types shared with `handler`.
 
 **response** — Stateless JSON error response helper. Produces a fixed shape: `{"error":"...","message":"...","details":"..."}`. No knowledge of handlers, clients, or configuration.
 
@@ -59,13 +60,16 @@ tbel_proxy/                  Repository root
     ├── AGENTS.md            Module-level agent instructions
     ├── handler/             HTTP layer (middleware, routing, auth, error mapping)
     │   ├── proxy.go         ProxyHandler + URL parsing + domain allowlist
-    │   ├── health.go        HealthHandler (TCP dial to SOCKS5 proxy)
+    │   ├── notconfigured.go 503 stub for routes without an upstream proxy URL
+    │   ├── health.go        HealthHandler (TCP dial to every configured proxy)
     │   ├── ratelimit.go     Per-IP rate limiter with background cleanup
     │   ├── requestid.go     X-Request-ID middleware (generate or forward)
     │   ├── *_test.go        Stub-based tests for all handlers and middleware
     │   └── AGENTS.md        Handler-level agent instructions
     ├── client/              Upstream transport
-    │   └── socks5.go        TLS client wrapper, local DNS dialer, profile mapping
+    │   ├── socks5.go        SOCKS5 TLS client wrapper, local DNS dialer, shared Client/Do/headers
+    │   ├── https.go         HTTP(S) CONNECT client (remote DNS, UA forwarding, default UA)
+    │   └── client_test.go   Constructor scheme validation + header forwarding tests
     ├── config/              Configuration
     │   ├── config.go        Env var parsing (TOKENBEL_PROXY_* prefix)
     │   └── config_test.go   Tests for env helpers
@@ -79,6 +83,8 @@ tbel_proxy/                  Repository root
 - URL parsing and HTTPS enforcement → `src/handler/proxy.go` (`parseTarget`)
 - Domain allowlist matching → `src/handler/proxy.go` (`isDomainAllowed`)
 - SOCKS5 dialer and local DNS resolution → `src/client/socks5.go` (`localDNSProxyDialer`)
+- HTTP(S) CONNECT client and remote DNS → `src/client/https.go` (`NewHttpsClient`)
+- Not-configured route stub → `src/handler/notconfigured.go`
 - Error response JSON shape → `src/response/error.go`
 - Rate limiting state → `src/handler/ratelimit.go` (in-memory `sync.Map`)
 - Health check logic → `src/handler/health.go` (TCP dial to SOCKS5 host)
@@ -87,9 +93,9 @@ tbel_proxy/                  Repository root
 
 ## 4. Life of a Request
 
-Proxy request flow (`GET /proxy` or `GET /socks5`):
+Proxy request flow (`GET /proxy`, `GET /socks5`, `GET /https`):
 
-1. **Entrypoint** — `src/main.go` wires a `http.ServeMux`. Both `/proxy` and `/socks5` resolve to the same middleware-wrapped handler chain.
+1. **Entrypoint** — `src/main.go` wires a `http.ServeMux`. `/proxy` and `/socks5` resolve to the same middleware-wrapped SOCKS5 handler chain; `/https` gets the same chain wrapped around either a CONNECT-based handler or the 503 not-configured stub. The rate-limit middleware instance is shared by both chains, giving one per-IP budget across all proxy routes.
 
 2. **RequestIDMiddleware** (`src/handler/requestid.go`) — Reads or generates `X-Request-ID`, stores it in request context, sets it on the response writer.
 
@@ -97,14 +103,14 @@ Proxy request flow (`GET /proxy` or `GET /socks5`):
 
 4. **ProxyHandler** (`src/handler/proxy.go`) — Validates bearer token, parses target URL from query params (`url` or `target`), enforces HTTPS-only, checks domain allowlist, applies per-request timeout via `context.WithTimeout`.
 
-5. **Upstream client** (`src/client/socks5.go`) — Builds an `fhttp.Request`, forwards filtered inbound headers, executes through the `tls-client` HTTP client which tunnels through the SOCKS5 proxy via the custom `localDNSProxyDialer`.
+5. **Upstream client** (`src/client/socks5.go` / `src/client/https.go`) — Builds an `fhttp.Request`, forwards filtered inbound headers, executes through the `tls-client` HTTP client which tunnels through the configured upstream: SOCKS5 via the custom `localDNSProxyDialer` (local IPv4 resolution) on `/socks5`+`/proxy`, or HTTP CONNECT with the original hostname on `/https`.
 
 6. **Response relay** — `ProxyHandler` receives `UpstreamResponse`, copies filtered response headers (strips hop-by-hop headers), writes status code and body to the downstream client. Upstream 403/429 responses are intercepted and returned as a structured `upstream_rejected` error.
 
 Health request flow (`GET /health`):
 
 1. **Entrypoint** — Wired directly on the `ServeMux`, bypasses all proxy middleware.
-2. **HealthHandler** (`src/handler/health.go`) — TCP-dials the SOCKS5 proxy host with a 3-second timeout. Returns `{"status":"ok"}` (200) or `{"status":"unhealthy","details":"proxy unreachable"}` (503).
+2. **HealthHandler** (`src/handler/health.go`) — TCP-dials every configured proxy host (SOCKS5 always; HTTPS when `TOKENBEL_PROXY_HTTPS_URL` is set) with a 3-second timeout. Returns `{"status":"ok"}` (200) or `{"status":"unhealthy","details":"proxy unreachable: <host>"}` (503).
 
 ## 5. Architectural Invariants & Constraints
 
@@ -136,9 +142,17 @@ Health request flow (`GET /health`):
   - **Rationale:** Historical project layout; `go.mod` declares `module tokenbel-proxy` and lives in `src/`.
   - **Enforcement / Signals (Observed):** `src/go.mod` exists; `src/main.go` declares `package main`.
 
-- **Rule:** Required env vars (`TOKENBEL_PROXY_SOCKS5_URL`, `TOKENBEL_PROXY_BEARER_TOKEN`) cause immediate exit if empty.
-  - **Rationale:** The service cannot function without a proxy URL and auth token; fail-fast at startup.
-  - **Enforcement / Signals (Observed):** `src/main.go:22–29` checks both and calls `os.Exit(1)`.
+- **Rule:** The `/https` route preserves both the target hostname and the caller's User-Agent end-to-end.
+  - **Rationale:** Anti-bot front-ends (pravo.by) reject requests whose DNS was resolved in a datacenter (local DNS + SOCKS-by-IP) and requests with Go/curl default UAs. Remote DNS and a real UA are what a browser-like request looks like.
+  - **Enforcement / Signals (Observed):** `src/client/https.go` passes no `WithProxyDialerFactory`, so tls-client's built-in connect dialer sends `CONNECT <hostname>:443`; `forwardHeaders` in `src/client/socks5.go` forwards the caller's UA (with `defaultUserAgent` fallback) only when the client was built with `forwardUserAgent=true`.
+
+- **Rule:** The SOCKS5 route keeps its historical behavior: local IPv4 DNS resolution and no User-Agent forwarding.
+  - **Rationale:** Existing gov.by consumers depend on this exact behavior; `/socks5` must not change when `/https` evolves.
+  - **Enforcement / Signals (Observed):** `src/client/socks5.go` (`localDNSProxyDialer`, `NewSocks5Client` sets `forwardUserAgent=false`).
+
+- **Rule:** Required env vars (`TOKENBEL_PROXY_SOCKS5_URL`, `TOKENBEL_PROXY_BEARER_TOKEN`) cause immediate exit if empty; `TOKENBEL_PROXY_HTTPS_URL` is optional and only gates the `/https` route.
+  - **Rationale:** The service cannot function without a proxy URL and auth token; fail-fast at startup. The HTTPS route is an additive feature — deployments without it must boot unchanged.
+  - **Enforcement / Signals (Observed):** `src/main.go:22–29` checks the required pair and calls `os.Exit(1)`; `/https` is wired to `NewNotConfiguredHandler` (503) when `TOKENBEL_PROXY_HTTPS_URL` is empty.
 
 - **Rule:** Rate limiter cleanup goroutine has no stop mechanism.
   - **Rationale:** Acceptable for a long-running server; the goroutine is lightweight and self-sustaining.

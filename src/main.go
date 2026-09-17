@@ -28,28 +28,46 @@ func main() {
 		os.Exit(1)
 	}
 
-	httpClient, err := client.NewClient(cfg.Socks5ProxyURL, cfg.Timeout, cfg.ClientProfile, cfg.InsecureTLS)
+	httpClient, err := client.NewSocks5Client(cfg.Socks5ProxyURL, cfg.Timeout, cfg.ClientProfile, cfg.InsecureTLS)
 	if err != nil {
 		slog.Error("failed to create SOCKS5 client", "error", err)
 		os.Exit(1)
 	}
 
-	var proxyHandler http.Handler = handler.NewProxyHandler(httpClient, cfg.AuthBearerToken, cfg.Timeout, cfg.AllowedDomains)
+	socksHandler := http.Handler(handler.NewProxyHandler(httpClient, cfg.AuthBearerToken, cfg.Timeout, cfg.AllowedDomains))
+
+	// The HTTPS (CONNECT) route is optional: without TOKENBEL_PROXY_HTTPS_URL
+	// it serves a 503 stub, and /socks5 + /proxy keep working unchanged.
+	httpsHandler := http.Handler(handler.NewNotConfiguredHandler("/https", "TOKENBEL_PROXY_HTTPS_URL"))
+	if cfg.HttpsProxyURL != "" {
+		httpsClient, err := client.NewHttpsClient(cfg.HttpsProxyURL, cfg.Timeout, cfg.ClientProfile, cfg.InsecureTLS)
+		if err != nil {
+			slog.Error("failed to create HTTPS proxy client", "error", err)
+			os.Exit(1)
+		}
+		httpsHandler = handler.NewProxyHandler(httpsClient, cfg.AuthBearerToken, cfg.Timeout, cfg.AllowedDomains)
+	}
 
 	if cfg.RateLimit > 0 {
 		burst := cfg.RateBurst
 		if burst <= 0 {
 			burst = int(cfg.RateLimit)
 		}
-		proxyHandler = handler.NewRateLimitMiddleware(burst, cfg.RateLimit)(proxyHandler)
+		// One middleware instance shared by both routes: a single per-IP
+		// budget across /socks5 and /https.
+		rateLimit := handler.NewRateLimitMiddleware(burst, cfg.RateLimit)
+		socksHandler = rateLimit(socksHandler)
+		httpsHandler = rateLimit(httpsHandler)
 	}
 
-	proxyHandler = handler.RequestIDMiddleware(proxyHandler)
+	socksHandler = handler.RequestIDMiddleware(socksHandler)
+	httpsHandler = handler.RequestIDMiddleware(httpsHandler)
 
 	mux := http.NewServeMux()
-	mux.Handle("/proxy", proxyHandler)
-	mux.Handle("/socks5", proxyHandler)
-	mux.Handle("/health", handler.NewHealthHandler(cfg.Socks5ProxyURL))
+	mux.Handle("/proxy", socksHandler)
+	mux.Handle("/socks5", socksHandler)
+	mux.Handle("/https", httpsHandler)
+	mux.Handle("/health", handler.NewHealthHandler(cfg.Socks5ProxyURL, cfg.HttpsProxyURL))
 
 	server := &http.Server{
 		Addr:         fmt.Sprintf(":%d", cfg.Port),
@@ -78,6 +96,7 @@ func main() {
 		"insecure_tls", cfg.InsecureTLS,
 		"rate_limit", cfg.RateLimit,
 		"allowed_domains", cfg.AllowedDomains,
+		"https_route_enabled", cfg.HttpsProxyURL != "",
 	)
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("server error", "error", err)

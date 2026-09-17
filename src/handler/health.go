@@ -3,6 +3,8 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -10,44 +12,53 @@ import (
 	"time"
 )
 
+// HealthHandler TCP-dials every configured proxy host. Empty URLs are
+// skipped, so a deployment without an HTTPS proxy reports the SOCKS5
+// upstream only.
 type HealthHandler struct {
-	proxyURL string
-	timeout  time.Duration
+	proxyURLs []string
+	timeout   time.Duration
 }
 
-func NewHealthHandler(proxyURL string) *HealthHandler {
+func NewHealthHandler(proxyURLs ...string) *HealthHandler {
 	return &HealthHandler{
-		proxyURL: proxyURL,
-		timeout:  3 * time.Second,
+		proxyURLs: proxyURLs,
+		timeout:   3 * time.Second,
 	}
 }
 
 func (h *HealthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.proxyURL == "" {
-		writeHealthResponse(w, http.StatusOK, "ok", "")
-		return
+	for _, proxyURL := range h.proxyURLs {
+		if proxyURL == "" {
+			continue
+		}
+		if err := h.checkProxy(r.Context(), proxyURL); err != nil {
+			slog.Error("health check failed", "error", err)
+			writeHealthResponse(w, http.StatusServiceUnavailable, "unhealthy", err.Error())
+			return
+		}
 	}
 
-	parsed, err := url.Parse(h.proxyURL)
+	writeHealthResponse(w, http.StatusOK, "ok", "")
+}
+
+func (h *HealthHandler) checkProxy(ctx context.Context, proxyURL string) error {
+	parsed, err := url.Parse(proxyURL)
 	if err != nil {
-		slog.Error("health check invalid proxy URL", "error", err)
-		writeHealthResponse(w, http.StatusServiceUnavailable, "unhealthy", "invalid proxy URL")
-		return
+		return errors.New("invalid proxy URL")
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
+	ctx, cancel := context.WithTimeout(ctx, h.timeout)
 	defer cancel()
 
 	d := net.Dialer{Timeout: h.timeout}
 	conn, err := d.DialContext(ctx, "tcp", parsed.Host)
 	if err != nil {
-		slog.Error("health check proxy unreachable", "proxy", parsed.Host, "error", err)
-		writeHealthResponse(w, http.StatusServiceUnavailable, "unhealthy", "proxy unreachable")
-		return
+		return fmt.Errorf("proxy unreachable: %s", parsed.Host)
 	}
 	conn.Close()
 
-	writeHealthResponse(w, http.StatusOK, "ok", "")
+	return nil
 }
 
 func writeHealthResponse(w http.ResponseWriter, status int, statusText, detail string) {

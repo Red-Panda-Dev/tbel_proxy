@@ -33,10 +33,11 @@ type UpstreamResponse struct {
 }
 
 type Client struct {
-	httpClient tls_client.HttpClient
+	httpClient       tls_client.HttpClient
+	forwardUserAgent bool
 }
 
-func NewClient(proxyURL string, timeout time.Duration, profileName string, insecureSkipVerify bool) (*Client, error) {
+func NewSocks5Client(proxyURL string, timeout time.Duration, profileName string, insecureSkipVerify bool) (*Client, error) {
 	u, err := url.Parse(proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid proxy URL: %w", err)
@@ -82,7 +83,7 @@ func NewClient(proxyURL string, timeout time.Duration, profileName string, insec
 		return nil, fmt.Errorf("set socks5 proxy: %w", err)
 	}
 
-	return &Client{httpClient: httpClient}, nil
+	return &Client{httpClient: httpClient, forwardUserAgent: false}, nil
 }
 
 func normalizeProxyURL(u *url.URL) string {
@@ -181,7 +182,7 @@ func (c *Client) Do(ctx context.Context, req *UpstreamRequest) (*UpstreamRespons
 	}
 
 	outReq = outReq.WithContext(ctx)
-	forwardHeaders(outReq, req.Headers)
+	forwardHeaders(outReq, req.Headers, c.forwardUserAgent)
 	slog.Debug("tls-client request prepared",
 		"method", strings.ToUpper(req.Method),
 		"url", req.URL,
@@ -226,18 +227,33 @@ func mapProfile(profileName string) (profiles.ClientProfile, error) {
 	}
 }
 
-func forwardHeaders(outReq *fhttp.Request, incoming http.Header) {
+func forwardHeaders(outReq *fhttp.Request, incoming http.Header, forwardUserAgent bool) {
 	order := make([]string, 0, len(incoming))
+	forwardingUA := false
 	for key, values := range incoming {
 		lowerKey := strings.ToLower(key)
-		if lowerKey == "authorization" || lowerKey == "host" || lowerKey == "content-length" || lowerKey == "accept-encoding" || lowerKey == "user-agent" {
+		if lowerKey == "authorization" || lowerKey == "host" || lowerKey == "content-length" || lowerKey == "accept-encoding" {
 			continue
+		}
+		if lowerKey == "user-agent" {
+			if !forwardUserAgent {
+				continue
+			}
+			forwardingUA = true
 		}
 
 		order = append(order, lowerKey)
 		for _, value := range values {
 			outReq.Header.Add(key, value)
 		}
+	}
+
+	// Anti-bot front-ends treat Go's implicit "Go-http-client/1.1" UA as a
+	// strong bot signal. On routes that forward the caller's UA, fall back
+	// to a profile-matched browser UA when the caller sent none.
+	if forwardUserAgent && !forwardingUA {
+		order = append(order, "user-agent")
+		outReq.Header.Set("User-Agent", defaultUserAgent)
 	}
 
 	if len(order) > 0 {

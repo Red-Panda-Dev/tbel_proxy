@@ -89,3 +89,22 @@ func TestEnvCSV_Empty(t *testing.T) {
 		t.Fatalf("expected nil, got %v", got)
 	}
 }
+
+func TestLoad_ReadsHttpsProxyURL(t *testing.T) {
+	os.Setenv("TOKENBEL_PROXY_HTTPS_URL", "http://user:pass@127.0.0.1:8080")
+	defer os.Unsetenv("TOKENBEL_PROXY_HTTPS_URL")
+
+	cfg := Load()
+
+	if cfg.HttpsProxyURL != "http://user:pass@127.0.0.1:8080" {
+		t.Fatalf("expected https proxy URL, got %s", cfg.HttpsProxyURL)
+	}
+}
+
+func TestLoad_HttpsProxyURLOptional(t *testing.T) {
+	cfg := Load()
+
+	if cfg.HttpsProxyURL != "" {
+		t.Fatalf("expected empty https proxy URL by default, got %s", cfg.HttpsProxyURL)
+	}
+}
